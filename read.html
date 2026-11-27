@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<!-- 多読の記事などを読み上げる単独ページ。台本トレーナー本体(index.html)とは別で、build.js の対象外。
+     使い方: read.html#title=題名&t=本文(encodeURIComponent)。本文はURLの#に入れるのでサーバーには送られない。 -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>読み上げ</title>
+<style>
+  :root {
+    --bg: #f7f5f0; --card: #ffffff; --ink: #1f2328; --sub: #6b7280;
+    --accent: #1d4ed8; --hl: #fde68a; --line: #e5e7eb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #15171a; --card: #1e2125; --ink: #e8e6e3; --sub: #9aa0a6;
+            --accent: #7aa2ff; --hl: #5b4a12; --line: #2c3036; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font-family: "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  .bar { position: sticky; top: 0; z-index: 2; background: var(--bg);
+         padding: calc(env(safe-area-inset-top) + 10px) 14px 10px;
+         border-bottom: 1px solid var(--line); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row + .row { margin-top: 8px; }
+  button, select { font: inherit; font-size: 15px; border-radius: 10px;
+         border: 1px solid var(--line); background: var(--card); color: var(--ink);
+         padding: 8px 12px; }
+  button.main { background: var(--accent); color: #fff; border-color: var(--accent);
+         font-weight: 600; min-width: 96px; }
+  button.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  select { max-width: 100%; flex: 1; }
+  .label { font-size: 13px; color: var(--sub); }
+  main { padding: 16px 16px calc(env(safe-area-inset-bottom) + 40px); max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 4px 0 14px; }
+  /* 英文は英語用のフォント、日本語のUIは日本語用のフォント(CLAUDE.md の規約) */
+  p, h1 { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  p { font-size: 19px; line-height: 1.75; margin: 0 0 1em; }
+  .s { border-radius: 4px; cursor: pointer; transition: background .15s; }
+  .s.now { background: var(--hl); }
+  .hidden p .s, .hidden h1 { color: transparent; text-shadow: 0 0 9px rgba(127,127,127,.55); }
+  .empty { color: var(--sub); font-size: 15px; line-height: 1.7; }
+  textarea { width: 100%; min-height: 220px; font: inherit; font-size: 16px; padding: 10px;
+         border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="row">
+    <button id="play" class="main">▶ 読む</button>
+    <button id="stop">■</button>
+    <button id="hide">文字を隠す</button>
+  </div>
+  <div class="row">
+    <span class="label">速さ</span>
+    <button class="rate" data-r="0.7">0.7</button>
+    <button class="rate" data-r="0.85">0.85</button>
+    <button class="rate" data-r="1">1.0</button>
+    <button class="rate" data-r="1.15">1.15</button>
+  </div>
+  <div class="row">
+    <span class="label">声</span>
+    <select id="voice"></select>
+  </div>
+</div>
+<main id="main"></main>
+
+<script>
+(function () {
+  var synth = window.speechSynthesis;
+  var main = document.getElementById('main');
+  var playBtn = document.getElementById('play');
+  var stopBtn = document.getElementById('stop');
+  var hideBtn = document.getElementById('hide');
+  var voiceSel = document.getElementById('voice');
+
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+
+  // ---- 本文を URL の # から読む(#t=本文&title=題名&r=速さ) ----
+  var params = new URLSearchParams(location.hash.slice(1));
+  var text = params.get('t') || '';
+  var title = params.get('title') || '';
+  var rate = parseFloat(params.get('r') || store('read.rate') || '1') || 1;
+
+  var sentences = [];   // {el, text}
+  var idx = 0, playing = false, token = 0;
+
+  function splitSentences(par) {
+    var out = par.match(/[^.!?。]+(?:[.!?。]+["'”’)]*|$)/g) || [par];
+    return out.map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+
+  function render() {
+    main.innerHTML = '';
+    sentences = [];
+    if (!text.trim()) {
+      main.innerHTML = '<p class="empty">読み上げる英文がありません。下に貼り付けて「表示」を押してください。</p>' +
+        '<textarea id="paste" placeholder="ここに英文を貼る"></textarea>' +
+        '<div class="row" style="margin-top:10px"><button id="show" class="main">表示</button></div>';
+      document.getElementById('show').onclick = function () {
+        text = document.getElementById('paste').value;
+        render();
+      };
+      return;
+    }
+    if (title) {
+      var h = document.createElement('h1');
+      h.textContent = title;
+      main.appendChild(h);
+    }
+    text.replace(/\r/g, '').split(/\n\s*\n/).forEach(function (par) {
+      par = par.replace(/\n/g, ' ').trim();
+      if (!par) return;
+      var p = document.createElement('p');
+      splitSentences(par).forEach(function (s, i) {
+        var span = document.createElement('span');
+        span.className = 's';
+        span.textContent = s;
+        var n = sentences.length;
+        span.onclick = function () { startFrom(n); };
+        sentences.push({ el: span, text: s });
+        p.appendChild(span);
+        p.appendChild(document.createTextNode(' '));
+      });
+      main.appendChild(p);
+    });
+  }
+
+  // ---- 声 ----
+  function loadVoices() {
+    var vs = synth.getVoices().filter(function (v) { return /^en/i.test(v.lang); });
+    if (!vs.length) return;
+    var saved = store('read.voice');
+    voiceSel.innerHTML = '';
+    vs.forEach(function (v) {
+      var o = document.createElement('option');
+      o.value = v.name;
+      o.textContent = v.name + '(' + v.lang + ')';
+      voiceSel.appendChild(o);
+    });
+    var pick = vs.find(function (v) { return v.name === saved; }) ||
+               vs.find(function (v) { return v.lang === 'en-US' && /Samantha|Ava|Siri/i.test(v.name); }) ||
+               vs.find(function (v) { return v.lang === 'en-US'; }) || vs[0];
+    voiceSel.value = pick.name;
+  }
+  loadVoices();
+  if (synth && 'onvoiceschanged' in synth) synth.onvoiceschanged = loadVoices;
+  voiceSel.onchange = function () { store('read.voice', voiceSel.value); };
+
+  function currentVoice() {
+    var name = voiceSel.value;
+    return synth.getVoices().find(function (v) { return v.name === name; });
+  }
+
+  // ---- 速さ ----
+  var rateBtns = document.querySelectorAll('.rate');
+  function markRate() {
+    rateBtns.forEach(function (b) { b.classList.toggle('on', parseFloat(b.dataset.r) === rate); });
+  }
+  rateBtns.forEach(function (b) {
+    b.onclick = function () {
+      rate = parseFloat(b.dataset.r);
+      store('read.rate', String(rate));
+      markRate();
+      if (playing) startFrom(idx);   // 今の文から速さを変えて読み直す
+    };
+  });
+  markRate();
+
+  // ---- 再生 ----
+  function highlight(i) {
+    sentences.forEach(function (s, k) { s.el.classList.toggle('now', k === i); });
+    if (sentences[i]) sentences[i].el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+
+  function speakAt(i, my) {
+    if (my !== token) return;
+    if (i >= sentences.length) { finish(); return; }
+    idx = i;
+    highlight(i);
+    var u = new SpeechSynthesisUtterance(sentences[i].text);
+    var v = currentVoice();
+    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = 'en-US'; }
+    u.rate = rate;
+    u.onend = function () { speakAt(i + 1, my); };
+    u.onerror = function () { if (my === token) speakAt(i + 1, my); };
+    synth.speak(u);
+  }
+
+  function startFrom(i) {
+    if (!synth || !sentences.length) return;
+    token++;
+    var my = token;
+    synth.cancel();
+    playing = true;
+    playBtn.textContent = '❚❚ 止める';
+    // iOS は cancel の直後の speak を落とすことがあるので少し待つ
+    setTimeout(function () { speakAt(i, my); }, 120);
+  }
+
+  function pause() {
+    token++;
+    synth.cancel();
+    playing = false;
+    playBtn.textContent = '▶ 続き';
+  }
+
+  function finish() {
+    playing = false;
+    idx = 0;
+    playBtn.textContent = '▶ 読む';
+    highlight(-1);
+  }
+
+  playBtn.onclick = function () {
+    if (!synth) { alert('この端末では読み上げが使えません'); return; }
+    if (playing) pause(); else startFrom(idx);
+  };
+  stopBtn.onclick = function () { token++; synth.cancel(); finish(); };
+
+  hideBtn.onclick = function () {
+    var on = main.classList.toggle('hidden');
+    hideBtn.textContent = on ? '文字を出す' : '文字を隠す';
+    hideBtn.classList.toggle('on', on);
+  };
+
+  window.addEventListener('hashchange', function () {
+    params = new URLSearchParams(location.hash.slice(1));
+    text = params.get('t') || '';
+    title = params.get('title') || '';
+    token++; synth && synth.cancel(); finish(); render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
